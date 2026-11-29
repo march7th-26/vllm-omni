@@ -2576,6 +2576,86 @@ class MiniMaxH3Pipeline(
             raise ValueError("MiniMax H3 chunked MP4 encoding currently expects one output per decoder")
         return videos[0]
 
+    def _release_request_end_cache(self) -> None:
+        """Experimental request-end policy; all other boundaries stay unchanged."""
+        policy = os.environ.get("H3_REQUEST_END_CACHE_POLICY", "release")
+        if policy not in {"release", "retain"}:
+            raise ValueError("H3_REQUEST_END_CACHE_POLICY must be release or retain")
+        try:
+            device_module = torch.get_device_module(self.device)
+            allocated = int(device_module.memory_allocated(self.device))
+            reserved = int(device_module.memory_reserved(self.device))
+            free, total = current_omni_platform.get_device_memory(self.device)
+            cached = max(0, reserved - allocated)
+        except Exception:
+            logger.exception("Request-end allocator telemetry unavailable; forcing release")
+            self._release_stage_cache()
+            return
+        # Conservative trial thresholds, not claimed to be optimal.
+        retain = policy == "retain" and cached <= 8 * 1024**3 and free >= 16 * 1024**3
+        logger.info(
+            "Request-end cache: policy=%s allocated=%d reserved=%d cached=%d free=%d total=%d action=%s",
+            policy,
+            allocated,
+            reserved,
+            cached,
+            free,
+            total,
+            "retain" if retain else "release",
+        )
+        if not retain:
+            self._release_stage_cache()
+        try:
+            after_free, _ = current_omni_platform.get_device_memory(self.device)
+            logger.info(
+                "Request-end cache after: allocated=%d reserved=%d free=%d",
+                int(device_module.memory_allocated(self.device)),
+                int(device_module.memory_reserved(self.device)),
+                after_free,
+            )
+        except Exception:
+            logger.exception("Request-end post-policy telemetry unavailable")
+
+    def _release_predecode_cache(self) -> None:
+        """Experimental pre-decode policy with bounded cache retention."""
+        policy = os.environ.get("H3_PREDECODE_CACHE_POLICY", "release")
+        if policy not in {"release", "retain"}:
+            raise ValueError("H3_PREDECODE_CACHE_POLICY must be release or retain")
+        try:
+            device_module = torch.get_device_module(self.device)
+            allocated = int(device_module.memory_allocated(self.device))
+            reserved = int(device_module.memory_reserved(self.device))
+            free, total = current_omni_platform.get_device_memory(self.device)
+            cached = max(0, reserved - allocated)
+        except Exception:
+            logger.exception("Pre-decode allocator telemetry unavailable; forcing release")
+            self._release_stage_cache()
+            return
+        # Conservative trial thresholds, not claimed to be optimal.
+        retain = policy == "retain" and cached <= 8 * 1024**3 and free >= 16 * 1024**3
+        logger.info(
+            "Pre-decode cache: policy=%s allocated=%d reserved=%d cached=%d free=%d total=%d action=%s",
+            policy,
+            allocated,
+            reserved,
+            cached,
+            free,
+            total,
+            "retain" if retain else "release",
+        )
+        if not retain:
+            self._release_stage_cache()
+        try:
+            after_free, _ = current_omni_platform.get_device_memory(self.device)
+            logger.info(
+                "Pre-decode cache after: allocated=%d reserved=%d free=%d",
+                int(device_module.memory_allocated(self.device)),
+                int(device_module.memory_reserved(self.device)),
+                after_free,
+            )
+        except Exception:
+            logger.exception("Pre-decode post-policy telemetry unavailable")
+
     def _release_stage_cache(self) -> None:
         """Return idle allocator pages to the device at stage boundaries.
 
@@ -2607,7 +2687,7 @@ class MiniMaxH3Pipeline(
         # Denoise just ended: its freed activation pages must not stay mapped
         # through the VAE decode peak. Decoding needs only the ViT decoder
         # half of the VAE, so the CNN encoder stays off the device.
-        self._release_stage_cache()
+        self._release_predecode_cache()
         with self._component_on_device(self.video_vae.decoder_component):
             with current_omni_platform.create_autocast_context(
                 device_type=self.device.type,
@@ -4020,7 +4100,7 @@ class MiniMaxH3Pipeline(
                 # tensor; drop the reference and return the idle pages instead of
                 # holding them through the next output's denoise/decode.
                 del video
-                self._release_stage_cache()
+                self._release_request_end_cache()
                 audios.append(audio)
         if not self.load_vae_decoder:
             return self._decoder_stage_output(

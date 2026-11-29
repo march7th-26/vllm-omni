@@ -831,6 +831,27 @@ class MiniMaxH3ReferenceKVResidentState(MiniMaxH3ReferenceKVTier2State):
     and overwrites the request-local pool, in layer/step order.
     """
 
+    # Experimental single-slot storage caches. Entries are checked out, never
+    # shared by live requests. Stream matching preserves queued-operation order.
+    _reusable_buffers: dict[str, tuple[torch.Tensor, Any]] = {}
+
+    def _allocate_reusable_buffer(self, kind: str, shape: tuple, like: torch.Tensor) -> torch.Tensor:
+        stream = getattr(torch, like.device.type).current_stream(like.device)
+        entry = self._reusable_buffers.pop(kind, None)
+        if entry is not None:
+            tensor, previous_stream = entry
+            if (
+                tuple(tensor.shape) == tuple(shape)
+                and tensor.dtype == like.dtype
+                and tensor.device == like.device
+                and previous_stream == stream
+            ):
+                _log.info("Ref2VA buffer reuse hit: kind=%s bytes=%d", kind, tensor.numel() * tensor.element_size())
+                return tensor
+            del tensor, entry
+        _log.info("Ref2VA buffer reuse miss: kind=%s shape=%s", kind, shape)
+        return torch.empty(shape, device=like.device, dtype=like.dtype)
+
     tier_name = "Resident"
     is_device_resident = True
 
@@ -868,7 +889,7 @@ class MiniMaxH3ReferenceKVResidentState(MiniMaxH3ReferenceKVTier2State):
             raise ValueError("resident cache requires unquantized storage")
         shape = (self.num_layers, 2, self.global_reference_rows, *key.shape[2:])
         if self._host_pool is None:
-            self._host_pool = torch.empty(shape, device=key.device, dtype=key.dtype)
+            self._host_pool = self._allocate_reusable_buffer("kv_pool", shape, key)
         if tuple(self._host_pool.shape) != shape or self._host_pool.dtype != key.dtype:
             raise ValueError("resident cache layout changed")
         positions = self.global_reference_positions
@@ -902,7 +923,7 @@ class MiniMaxH3ReferenceKVResidentState(MiniMaxH3ReferenceKVTier2State):
         shape = (2, 1, cached_k.shape[0] + key.shape[1], *key.shape[2:])
         scratch = getattr(self, "_concat_scratch", None)
         if scratch is None:
-            scratch = torch.empty(shape, device=key.device, dtype=key.dtype)
+            scratch = self._allocate_reusable_buffer("concat_scratch", shape, key)
             self._concat_scratch = scratch
         elif tuple(scratch.shape) != shape or scratch.dtype != key.dtype or scratch.device != key.device:
             raise RuntimeError("resident concatenation layout changed")
@@ -911,8 +932,17 @@ class MiniMaxH3ReferenceKVResidentState(MiniMaxH3ReferenceKVTier2State):
         return scratch[0], scratch[1]
 
     def close(self) -> None:
+        buffers = {"kv_pool": self._host_pool, "concat_scratch": getattr(self, "_concat_scratch", None)}
+        # Discard buffers from an interrupted step; retain storage only after
+        # normal completion. New state still starts with an empty KV sentinel.
+        completed = self._step is None
         super().close()
         self._concat_scratch = None
+        if completed:
+            for kind, tensor in buffers.items():
+                if tensor is not None:
+                    stream = getattr(torch, tensor.device.type).current_stream(tensor.device)
+                    self._reusable_buffers[kind] = (tensor, stream)
 
     def mark_block_cache_skipped(self, layer_indices: list[int]) -> None:
         _MiniMaxH3ReferenceKVBase.mark_block_cache_skipped(self, layer_indices)
